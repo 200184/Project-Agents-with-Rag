@@ -4,5 +4,5 @@ langchain-google-genai>=4.6
 langchain-anthropic>=1.9
 langchain-text-splitters>=1.2
 rank_bm25>=0.2
-streamlit>=1.40
+streamlit>=1.45
 pandas>=2.0

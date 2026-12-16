@@ -376,6 +376,15 @@ def build_graph(llm, store: OrderStore, retriever: PolicyRetriever):
 # =============================================================================
 # 8. OFFLINE DEMO "LLM" (rule-based stand-in so the app works without an API key)
 # =============================================================================
+def cite(sections: list[str]) -> str:
+    """["1. Return window"] -> "section 1 (Return window)" """
+    out = []
+    for s in sections:
+        num, _, title = s.partition(". ")
+        out.append(f"section {num} ({title})" if title else s)
+    return " and ".join(out)
+
+
 class DemoLLM:
     def bind_tools(self, tools):
         return self
@@ -426,61 +435,150 @@ class DemoLLM:
         if elig.get("eligible"):
             return AIMessage(
                 content=f"Your {order['item']} ({order['order_id']}) qualifies for a refund of "
-                        f"{format_inr(elig['refund_amount'])} under {', '.join(elig['policy_sections'])}. "
+                        f"{format_inr(elig['refund_amount'])} under {cite(elig['policy_sections'])}. "
                         "I've submitted it for approval by our team.",
                 tool_calls=[self._call("request_refund", {"order_id": order["order_id"], "reason": last_user,
                                                           "customer_reports_defect": defect})])
         return AIMessage(content=f"Sorry, {order['order_id']} isn't eligible for a refund: "
-                                 f"{' '.join(elig['reasons'])} (policy: {', '.join(elig['policy_sections'])}).")
+                                 f"{' '.join(elig['reasons'])} (see {cite(elig['policy_sections'])}).")
 
 
 # =============================================================================
 # 9. STREAMLIT UI
 # =============================================================================
+def nice_date(iso: str | None) -> str:
+    return date.fromisoformat(iso).strftime("%d %b %Y") if iso else "Not delivered yet"
+
+
+STATUS_BADGE = {"delivered": ":green-badge[Delivered]", "shipped": ":blue-badge[On the way]"}
+
+
+def order_badges(order: dict) -> str:
+    badges = [STATUS_BADGE.get(order["status"], f":gray-badge[{order['status'].title()}]")]
+    if order.get("final_sale"):
+        badges.append(":orange-badge[Final sale]")
+    if order.get("condition") == "defective":
+        badges.append(":red-badge[Defective]")
+    if order.get("refund_status") == "processed":
+        badges.append(":violet-badge[Refunded]")
+    return " ".join(badges)
+
+
+def describe_step(name: str, r: dict) -> str:
+    """Turn one tool result into a plain-English line for the chat."""
+    if "error" in r and name != "request_refund":
+        return f"⚠️ {r['error']}"
+    if name == "get_order":
+        return (f"📦 **Checked order {r['order_id']}**: {r['item']} · {format_inr(r['amount'])} · "
+                f"{'delivered ' + nice_date(r['delivered_date']) if r.get('delivered_date') else 'not delivered yet'}")
+    if name == "search_refund_policy":
+        sections = ", ".join(x["section"] for x in r.get("results", []) if x.get("section"))
+        return f"📖 **Read the refund policy**: {sections or 'no matching section'}"
+    if name == "check_refund_eligibility":
+        reasons = " ".join(r.get("reasons", []))
+        if r.get("eligible"):
+            return f"✅ **Eligible for {format_inr(r['refund_amount'])}**: {reasons}"
+        return f"❌ **Not eligible**: {reasons}"
+    if name == "request_refund":
+        status = r.get("status")
+        if status == "refund_processed":
+            return f"💸 **Refund issued**: {format_inr(r['amount'])} (ID {r['refund_id']}), approved by {r['approver']}"
+        if status == "rejected_by_reviewer":
+            return f"🚫 **Declined by reviewer**{': ' + r['note'] if r.get('note') else ''}"
+        if status == "escalated":
+            return "⬆️ **Escalated to a supervisor**: the amount is above the agent's approval limit"
+        return f"❌ **Refund not submitted**: {r.get('error') or ' '.join(r.get('reasons', []))}"
+    return f"🔧 {name}"
+
+
+def group_turns(messages) -> list[dict]:
+    """Group raw LangGraph messages into chat turns: user text, or assistant steps + replies."""
+    turns: list[dict] = []
+    for m in messages:
+        if isinstance(m, HumanMessage):
+            turns.append({"role": "user", "text": m.content})
+            continue
+        if not turns or turns[-1]["role"] != "assistant":
+            turns.append({"role": "assistant", "steps": [], "texts": []})
+        if isinstance(m, AIMessage) and m.text:
+            turns[-1]["texts"].append(m.text)
+        elif isinstance(m, ToolMessage):
+            try:
+                turns[-1]["steps"].append(describe_step(m.name, json.loads(m.content)))
+            except (ValueError, KeyError, TypeError):
+                turns[-1]["steps"].append(f"🔧 {m.name}")
+    return turns
+
+
+CSS = """
+<style>
+.block-container {padding-top: 3.5rem; max-width: 1200px;}
+[data-testid="stChatMessage"] {border-radius: 14px;}
+.hero {padding: 1.1rem 1.4rem; border-radius: 16px; margin-bottom: .6rem;
+       background: linear-gradient(120deg, #0f766e 0%, #155e75 100%); color: #fff;}
+.hero h1 {color: #fff; font-size: 1.7rem; margin: 0 0 .2rem 0; padding: 0;}
+.hero p {color: #e6fffb; margin: 0; font-size: .95rem;}
+</style>
+"""
+
+SUGGESTIONS = {
+    "CUST-1": ["I want to return my headphones, order ORD-1001",
+               "Can I get a refund for ORD-1002?",
+               "Where is my smart watch, ORD-1005?",
+               "How long do I have to return electronics?"],
+    "CUST-2": ["My coffee maker ORD-1004 arrived broken",
+               "Can I return the jacket, ORD-1003?",
+               "When will I get my money back?",
+               "Are clearance items refundable?"],
+}
+
+
 def main():
     import pandas as pd
     import streamlit as st
 
-    st.set_page_config(page_title="Refund Agent", page_icon="💳", layout="wide")
+    st.set_page_config(page_title="Refund Assistant", page_icon="💳", layout="wide")
+    st.markdown(CSS, unsafe_allow_html=True)
     ss = st.session_state
 
     if "store" not in ss:  # one order store + retriever per browser session
-        ss.store, ss.retriever, ss.graphs = OrderStore(), PolicyRetriever(), {}
+        ss.store, ss.retriever, ss.graphs, ss.decisions = OrderStore(), PolicyRetriever(), {}, []
 
     def new_conversation():
-        ss.thread_id, ss.started = str(uuid.uuid4()), False
+        ss.thread_id, ss.started, ss.queued = str(uuid.uuid4()), False, None
 
     if "thread_id" not in ss:
         new_conversation()
 
-    # ---- sidebar ----
+    # ---------------- sidebar ----------------
     with st.sidebar:
-        st.header("Settings")
-        has_gemini = bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
-        has_claude = bool(os.getenv("ANTHROPIC_API_KEY"))
-        brains = ["Gemini", "Claude", "Offline demo (no API key)"]
-        brain = st.radio("Agent brain", brains, index=0 if has_gemini else 1 if has_claude else 2,
-                         on_change=new_conversation)
-        provider = {"Gemini": "gemini", "Claude": "claude"}.get(brain, "demo")
-        if provider == "gemini" and not has_gemini:
-            st.warning("Set GOOGLE_API_KEY before starting Streamlit.")
-        if provider == "claude" and not has_claude:
-            st.warning("Set ANTHROPIC_API_KEY before starting Streamlit.")
-        customer = st.selectbox("Logged-in customer", ["CUST-1", "CUST-2"], on_change=new_conversation)
-        st.caption("CUST-1: ORD-1001, 1002, 1005 · CUST-2: ORD-1003, 1004")
-        st.divider()
-        st.subheader("Reviewer")
-        reviewer = st.text_input("Name", value="support.agent")
-        role = st.selectbox("Role", ["agent", "supervisor"],
-                            help=f"Refunds above {format_inr(SUPERVISOR_THRESHOLD)} need a supervisor.")
-        st.divider()
-        if st.button("New conversation", width="stretch"):
+        st.markdown("### 👤 Customer")
+        customer = st.selectbox("Signed in as", ["CUST-1", "CUST-2"], on_change=new_conversation,
+                                label_visibility="collapsed")
+        if st.button("🔄 New conversation", width="stretch"):
             new_conversation()
             st.rerun()
-        model = {"gemini": GEMINI_MODEL, "claude": CLAUDE_MODEL}.get(provider, "rule-based demo")
-        st.caption(f"Model: `{model}` · date {today()}")
 
-    # ---- graph for the chosen brain ----
+        st.markdown("### 🧑‍💼 Reviewer")
+        reviewer = st.text_input("Reviewer name", value="support.agent")
+        role = st.segmented_control("Role", ["agent", "supervisor"], default="agent",
+                                    help=f"Refunds above {format_inr(SUPERVISOR_THRESHOLD)} need a supervisor.") or "agent"
+
+        with st.expander("⚙️ AI model", expanded=False):
+            has_gemini = bool(os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY"))
+            has_claude = bool(os.getenv("ANTHROPIC_API_KEY"))
+            brains = ["Gemini", "Claude", "Offline demo (no API key)"]
+            brain = st.radio("Agent brain", brains, index=0 if has_gemini else 1 if has_claude else 2,
+                             on_change=new_conversation)
+            provider = {"Gemini": "gemini", "Claude": "claude"}.get(brain, "demo")
+            model = {"gemini": GEMINI_MODEL, "claude": CLAUDE_MODEL}.get(provider, "rule-based demo")
+            st.caption(f"Model: `{model}` · date {today().strftime('%d %b %Y')}")
+        if provider == "gemini" and not has_gemini:
+            st.warning("Set GOOGLE_API_KEY before starting the app, or choose Offline demo under ⚙️ AI model.")
+        if provider == "claude" and not has_claude:
+            st.warning("Set ANTHROPIC_API_KEY before starting the app.")
+
+    # ---------------- graph for the chosen brain ----------------
     if provider not in ss.graphs:
         try:
             llm = DemoLLM() if provider == "demo" else build_llm(provider)
@@ -497,84 +595,176 @@ def main():
         interrupts = graph.get_state(cfg).interrupts
         return interrupts[0].value if interrupts else None
 
-    def run(payload):
+    def send(text: str):
+        payload = {"messages": [HumanMessage(text)]}
+        if not ss.started:
+            payload["customer_id"], ss.started = customer, True
         try:
-            with st.spinner("Agent is working..."):
+            with st.spinner("Checking your order and our refund policy..."):
                 graph.invoke(payload, cfg)
         except Exception as e:
-            st.error(f"Agent error: {e}")
+            st.error(f"Sorry, something went wrong: {e}")
 
-    st.title("💳 Refund Agent")
-    st.caption("LangGraph + LangChain + RAG · refunds pause for human approval · amounts in INR")
-    tab_chat, tab_queue, tab_data = st.tabs(["Customer chat", "Approval queue", "Orders & audit log"])
+    def decide(approved: bool, note: str, p: dict):
+        decision = {"approved": approved, "reviewer": reviewer, "role": role, "note": note}
+        try:
+            with st.spinner("Recording the decision..."):
+                graph.invoke(Command(resume=decision), cfg)
+        except Exception as e:
+            st.error(f"Could not record the decision: {e}")
+            return
+        outcome = ("Escalated" if approved and p["requires_supervisor"] and role != "supervisor"
+                   else "Approved" if approved else "Declined")
+        ss.decisions.insert(0, {"Order": p["order_id"], "Item": p["item"], "Amount": format_inr(p["amount"]),
+                                "Decision": outcome, "Reviewer": f"{reviewer} ({role})", "Note": note or "—"})
 
-    # ---- customer chat ----
+    if ss.get("queued"):  # a suggestion or order button was clicked
+        text, ss.queued = ss.queued, None
+        send(text)
+
+    p = pending()
+
+    # ---------------- header ----------------
+    st.markdown(
+        '<div class="hero"><h1>💳 Refund Assistant</h1>'
+        "<p>Ask about an order or a refund. The assistant checks your order and the refund policy, "
+        "and every refund is approved by a person before any money moves.</p></div>",
+        unsafe_allow_html=True,
+    )
+    tab_chat, tab_queue, tab_data = st.tabs(
+        ["💬 Chat", f"🛎️ Approval queue{' (1)' if p else ''}", "📊 Orders & refunds"])
+
+    # ---------------- chat ----------------
     with tab_chat:
-        for m in (graph.get_state(cfg).values.get("messages", []) if ss.started else []):
-            if isinstance(m, HumanMessage):
-                st.chat_message("user").write(m.content)
-            elif isinstance(m, AIMessage):
-                if m.text:
-                    st.chat_message("assistant").write(m.text)
-                if m.tool_calls:
-                    with st.expander("🔧 Tool calls: " + ", ".join(c["name"] for c in m.tool_calls)):
-                        for c in m.tool_calls:
-                            st.code(f"{c['name']}({json.dumps(c['args'])})", language="python")
-            elif isinstance(m, ToolMessage):
-                with st.expander(f"📄 Result: {m.name}"):
-                    st.json(json.loads(m.content))
+        chat_col, orders_col = st.columns([2.2, 1], gap="large")
 
-        p = pending()
-        if p:
-            st.info(f"⏳ Refund for **{p['order_id']}** ({format_inr(p['amount'])}) is waiting for "
-                    "human approval. Open the **Approval queue** tab.")
-        prompt = st.chat_input("e.g. I want to return my headphones, order ORD-1001", disabled=bool(p))
+        with orders_col:
+            st.markdown("#### Your orders")
+            for o in ss.store.orders.values():
+                if o["customer_id"] != customer:
+                    continue
+                with st.container(border=True):
+                    st.markdown(f"**{o['item']}**  \n{o['order_id']} · **{format_inr(o['amount'])}**")
+                    st.markdown(order_badges(o))
+                    st.caption(f"Delivered: {nice_date(o['delivered_date'])}" if o["delivered_date"]
+                               else "Not delivered yet")
+                    if o["refund_status"] == "none":
+                        if st.button("Request refund", key=f"req_{o['order_id']}", width="stretch",
+                                     disabled=bool(p)):
+                            ss.queued = f"I'd like a refund for my {o['item']}, order {o['order_id']}"
+                            st.rerun()
+
+        with chat_col:
+            messages = graph.get_state(cfg).values.get("messages", []) if ss.started else []
+            if not messages:
+                with st.chat_message("assistant", avatar="💳"):
+                    st.markdown(f"Hi! 👋 I'm your refund assistant. I can check your orders, explain our "
+                                f"refund policy and start a refund for you. What can I help with?")
+                st.caption("Try one of these:")
+                cols = st.columns(2)
+                for i, s in enumerate(SUGGESTIONS[customer]):
+                    if cols[i % 2].button(s, key=f"sugg_{i}", width="stretch"):
+                        ss.queued = s
+                        st.rerun()
+
+            for t in group_turns(messages):
+                if t["role"] == "user":
+                    with st.chat_message("user", avatar="🙂"):
+                        st.markdown(t["text"])
+                    continue
+                with st.chat_message("assistant", avatar="💳"):
+                    if t["steps"]:
+                        with st.expander(f"🔎 How I checked this ({len(t['steps'])} steps)"):
+                            for step in t["steps"]:
+                                st.markdown(step)
+                    for text in t["texts"]:
+                        st.markdown(text)
+
+            if p:
+                with st.chat_message("assistant", avatar="⏳"):
+                    with st.container(border=True):
+                        st.markdown(f"**Refund request sent for approval**  \n"
+                                    f"{p['item']} · {p['order_id']} · **{format_inr(p['amount'])}**")
+                        st.caption("A support reviewer is checking it. You'll see the result here. "
+                                   "(Demo: open the 🛎️ Approval queue tab to act as the reviewer.)")
+
+        prompt = st.chat_input("Waiting for the reviewer's decision..." if p
+                               else "Type your question, e.g. 'I want to return order ORD-1001'",
+                               disabled=bool(p))
         if prompt:
-            payload = {"messages": [HumanMessage(prompt)]}
-            if not ss.started:
-                payload["customer_id"], ss.started = customer, True
-            run(payload)
+            send(prompt)
             st.rerun()
 
-    # ---- approval queue ----
+    # ---------------- approval queue ----------------
     with tab_queue:
-        p = pending()
         if not p:
-            st.success("No refunds waiting for approval.")
+            st.success("🎉 All caught up. No refunds are waiting for approval.")
         else:
+            order = ss.store.orders.get(p["order_id"], {})
             with st.container(border=True):
-                st.subheader(f"Refund request · {p['order_id']} · {p['item']}")
-                c1, c2 = st.columns(2)
-                c1.metric("Amount", f"{format_inr(p['amount'])} INR")
-                c2.metric("Supervisor needed", "Yes" if p["requires_supervisor"] else "No")
-                st.markdown(f"**Customer's reason:** {p['customer_reason'] or '—'}")
-                st.markdown("**Eligibility check:** " + " ".join(p["eligibility_reasons"]))
-                st.markdown("**Policy sections:** " + ", ".join(p["policy_sections"]))
+                head, badge = st.columns([3, 1])
+                head.markdown(f"### Refund request · {p['order_id']}")
+                head.caption(f"Customer {order.get('customer_id', '—')} · {p['item']}")
+                badge.markdown(":orange-badge[Needs supervisor]" if p["requires_supervisor"]
+                               else ":green-badge[Agent can approve]")
+
+                c1, c2, c3 = st.columns(3)
+                c1.metric("Refund amount", format_inr(p["amount"]))
+                c2.metric("Delivered", nice_date(order.get("delivered_date")))
+                c3.metric("Condition", str(order.get("condition", "—")).title())
+
+                st.markdown("**What the customer said**")
+                st.markdown(f"> {p['customer_reason'] or '—'}")
+                st.markdown("**Policy check**")
+                for reason in p["eligibility_reasons"]:
+                    st.markdown(f"✅ {reason}")
+                st.markdown(" ".join(f":blue-badge[{s}]" for s in p["policy_sections"]))
+
                 if p["requires_supervisor"] and role != "supervisor":
-                    st.warning(f"This refund is above {format_inr(SUPERVISOR_THRESHOLD)}. "
-                               "Approving as 'agent' will escalate it instead of paying out.")
-                note = st.text_area("Reviewer note", key=f"note_{ss.thread_id}")
+                    st.warning(f"This refund is above {format_inr(SUPERVISOR_THRESHOLD)}. If you approve as "
+                               "**agent**, it will be escalated instead of paid. Switch the role to supervisor "
+                               "in the sidebar to pay it out.")
+                note = st.text_area("Note for the record (optional)", key=f"note_{ss.thread_id}",
+                                    placeholder="e.g. Verified with the customer by phone")
                 a, r = st.columns(2)
-                decision = None
                 if a.button("✅ Approve refund", type="primary", width="stretch"):
-                    decision = {"approved": True, "reviewer": reviewer, "role": role, "note": note}
-                if r.button("❌ Reject", width="stretch"):
-                    decision = {"approved": False, "reviewer": reviewer, "role": role, "note": note}
-                if decision:
-                    run(Command(resume=decision))
+                    decide(True, note, p)
+                    st.rerun()
+                if r.button("❌ Decline", width="stretch"):
+                    decide(False, note, p)
                     st.rerun()
 
-    # ---- data ----
+        if ss.decisions:
+            st.markdown("#### Recent decisions")
+            st.dataframe(pd.DataFrame(ss.decisions), hide_index=True, width="stretch")
+
+    # ---------------- orders & refunds ----------------
     with tab_data:
-        st.subheader("Orders")
-        orders = pd.DataFrame(ss.store.orders.values())
-        orders["amount"] = orders["amount"].map(format_inr)
+        log = ss.store.audit_log
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Orders", len(ss.store.orders))
+        m2.metric("Refunds issued", len(log))
+        m3.metric("Total refunded", format_inr(sum(e["amount"] for e in log)))
+
+        st.markdown("#### Orders")
+        status_text = {"delivered": "✅ Delivered", "shipped": "🚚 On the way"}
+        orders = pd.DataFrame([{
+            "Order": o["order_id"], "Customer": o["customer_id"], "Item": o["item"],
+            "Category": o["category"].title(), "Amount": format_inr(o["amount"]),
+            "Status": status_text.get(o["status"], o["status"].title()),
+            "Delivered on": nice_date(o["delivered_date"]) if o["delivered_date"] else "—",
+            "Condition": o["condition"].title(), "Final sale": "Yes" if o["final_sale"] else "No",
+            "Refunded": "💸 Yes" if o["refund_status"] == "processed" else "—",
+        } for o in ss.store.orders.values()])
         st.dataframe(orders, hide_index=True, width="stretch")
-        st.subheader("Refund audit log")
-        if ss.store.audit_log:
-            log = pd.DataFrame(ss.store.audit_log)
-            log["amount"] = log["amount"].map(format_inr)
-            st.dataframe(log, hide_index=True, width="stretch")
+
+        st.markdown("#### Refunds issued")
+        if log:
+            st.dataframe(pd.DataFrame([{
+                "Refund ID": e["refund_id"], "Order": e["order_id"], "Amount": format_inr(e["amount"]),
+                "Approved by": e["approver"], "Note": e["note"] or "—",
+                "When (UTC)": e["at"].replace("T", " ")[:16],
+            } for e in log]), hide_index=True, width="stretch")
         else:
             st.caption("No refunds issued yet.")
 

@@ -200,28 +200,47 @@ def test_build_llm_providers(monkeypatch):
 
 # ---------------------------------------------------------------- Streamlit UI (offline demo mode)
 def chat_text(at):
-    return " ".join(m.markdown[0].value for m in at.chat_message if m.markdown)
+    """All text shown inside chat bubbles, including the 'How I checked this' steps."""
+    return " ".join(md.value for m in at.chat_message for md in m.markdown)
 
 
-def test_ui_approve_flow():
+def start_app():
     from streamlit.testing.v1 import AppTest
 
     at = AppTest.from_file(APP, default_timeout=30).run()
     assert not at.exception
     assert at.sidebar.radio[0].value.startswith("Offline")  # no key -> demo mode
+    return at
 
+
+def test_ui_approve_flow():
+    at = start_app()
     at.chat_input[0].set_value("I want to return my headphones, order ORD-1001").run()
-    assert any("waiting for human approval" in i.value for i in at.info)
+    text = chat_text(at)
+    assert "Refund request sent for approval" in text
+    assert "Checked order ORD-1001" in text and "Eligible for ₹10,999" in text  # plain-English steps
+    assert not at.json  # no raw JSON in the UI
 
     next(b for b in at.button if "Approve" in b.label).click().run()
-    assert "processed" in chat_text(at) and "₹10,999" in chat_text(at)
-    assert not at.info
+    text = chat_text(at)
+    assert "Refund issued" in text and "processed" in text and "₹10,999" in text
+    assert "Refund request sent for approval" not in text
+    assert not at.json
 
 
 def test_ui_ineligible_order():
-    from streamlit.testing.v1 import AppTest
-
-    at = AppTest.from_file(APP, default_timeout=30).run()
+    at = start_app()
     at.chat_input[0].set_value("refund ORD-1002 please").run()
+    text = chat_text(at)
+    assert "isn't eligible" in text and "Not eligible" in text
+    assert "Refund request sent for approval" not in text
+
+
+def test_ui_suggestion_and_order_buttons():
+    at = start_app()
+    next(b for b in at.button if b.label.startswith("I want to return my headphones")).click().run()
+    assert "Refund request sent for approval" in chat_text(at)
+
+    at = start_app()
+    at.button(key="req_ORD-1002").click().run()  # "Request refund" on the order card
     assert "isn't eligible" in chat_text(at)
-    assert not at.info
