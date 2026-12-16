@@ -28,6 +28,15 @@ No key? Choose **Offline demo** in the sidebar. For Claude, set `ANTHROPIC_API_K
 Try as **CUST-1**: "Return my headphones, order ORD-1001" (eligible, goes to the Approval queue tab)
 or "Refund ORD-1002" (used item, refused). As **CUST-2**: "ORD-1004 arrived broken" (defective, eligible).
 
+## Tests
+```bash
+pip install pytest
+pytest -v
+```
+`test_refund_agent.py` runs 28 tests without an API key. A scripted fake model drives the real
+LangGraph workflow. The tests cover policy search, the refund rules, approve/reject, double refunds,
+the supervisor limit, another customer's order, the refund amount, rupee formatting and the Streamlit UI.
+
 ## Settings (environment variables)
 | Variable | Default |
 |---|---|

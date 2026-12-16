@@ -151,16 +151,28 @@ class OrderStore:
 _STOP = {"a", "an", "the", "is", "are", "of", "to", "and", "or", "for", "in", "on", "my", "i", "it", "be", "can"}
 
 
+# Everyday words -> the policy's own wording, so keyword search still finds the section.
+_SYNONYMS = {
+    "money": "refund", "cash": "refund", "reimburs": "refund", "payback": "refund",
+    "when": "timing", "long": "timing", "soon": "timing",
+    "broken": "defect", "damag": "defect", "faulty": "defect", "cracked": "defect",
+    "sale": "final", "clearance": "final",
+    "arriv": "deliver", "receiv": "deliver", "ship": "deliver",
+}
+
+
 def _tokens(text: str) -> list[str]:
     out = []
     for w in re.findall(r"[a-z0-9]+", text.lower()):
         if w in _STOP:
             continue
-        for suffix in ("ive", "ing", "ed", "s"):  # tiny stemmer: defective -> defect
+        for suffix in ("ive", "ing", "ed", "e", "s"):  # tiny stemmer: defective -> defect
             if w.endswith(suffix) and len(w) - len(suffix) >= 4:
                 w = w[: -len(suffix)]
                 break
         out.append(w)
+        if w in _SYNONYMS:
+            out.append(_SYNONYMS[w])
     return out
 
 
