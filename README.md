@@ -32,6 +32,14 @@ or "Refund ORD-1002" (used item, refused). As **CUST-2**: "ORD-1004 arrived brok
 Open **📂 Your data** in the sidebar and upload either file or both. The app reloads with that data.
 Remove a file to go back to the sample data. Both sample files can be downloaded there to see the format.
 
+**Test files.** [`sample_data/`](sample_data) has a ready-made pair to try the uploads:
+- `test_orders.csv`: 4 orders for 2 customers (`ravi@example.com`, `meera@example.com`). It uses different
+  column names (Order No, Product, Price…), amounts like `₹4,599` and day-first dates, to show the flexible import.
+- `test_refund_policy.pdf`: a 5-section policy (eligibility, electronics, damaged items, refund timelines, approvals).
+
+With `REFUND_AGENT_TODAY=2026-12-16`, as **meera@example.com** "I want to return my Mixer Grinder, order A-79" is eligible
+(defective, ₹18,500, so it needs a supervisor). As **ravi@example.com**, "Refund A-78" is refused (used item).
+
 **Orders (CSV).** One row per order. Required columns: `order_id`, `customer_id`, `item`, `amount`.
 
 | Column | Required | Also recognised as | Example values |

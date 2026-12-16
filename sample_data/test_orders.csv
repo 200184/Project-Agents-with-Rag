@@ -1,0 +1,5 @@
+Order No,Customer,Product,Price,Category,Order Status,Delivery Date,Condition,Clearance
+A-77,ravi@example.com,Bluetooth Speaker,"₹4,599",electronics,Delivered,10/12/2026,new,no
+A-78,ravi@example.com,Yoga Mat,Rs. 1299,fitness,delivered,2026-11-01,used,no
+A-79,meera@example.com,Mixer Grinder,"18,500",home,Completed,12-12-2026,damaged,
+A-80,meera@example.com,Sunglasses,999,accessories,In Transit,,,yes
