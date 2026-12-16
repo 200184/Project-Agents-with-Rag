@@ -14,7 +14,7 @@ customer message -> agent (Gemini / Claude) -> tools -> agent -> ... -> reply
                                                            reject  -> nothing issued
 ```
 Tools: `get_order`, `search_refund_policy` (RAG), `check_refund_eligibility`, `request_refund`.
-Refunds above ₹15,000 need a supervisor.
+Refunds above ₹15,000 need a supervisor (changeable under **📏 Refund rules**).
 
 ## Run
 ```bash
@@ -28,14 +28,46 @@ No key? Choose **Offline demo** in the sidebar. For Claude, set `ANTHROPIC_API_K
 Try as **CUST-1**: "Return my headphones, order ORD-1001" (eligible, goes to the Approval queue tab)
 or "Refund ORD-1002" (used item, refused). As **CUST-2**: "ORD-1004 arrived broken" (defective, eligible).
 
+## Use your own data
+Open **📂 Your data** in the sidebar and upload either file or both. The app reloads with that data.
+Remove a file to go back to the sample data. Both sample files can be downloaded there to see the format.
+
+**Orders (CSV).** One row per order. Required columns: `order_id`, `customer_id`, `item`, `amount`.
+
+| Column | Required | Also recognised as | Example values |
+|---|---|---|---|
+| `order_id` | yes | Order No, Order Number, ID | `ORD-1001`, `A-77` |
+| `customer_id` | yes | Customer, Customer Name, Email | `CUST-1`, `ravi@example.com` |
+| `item` | yes | Product, Product Name, Description | `Wireless Headphones` |
+| `amount` | yes | Price, Total, Order Value | `10999`, `₹10,999`, `Rs. 1299` |
+| `category` | no | Product Category, Type | `electronics` (gets the shorter window) |
+| `status` | no | Order Status, Delivery Status | `delivered`, `shipped`, `in transit` |
+| `delivered_date` | no | Delivery Date, Delivered On | `2026-12-05`, `05/12/2026` (day first) |
+| `condition` | no | Item Condition | `unopened`, `used`, `defective`, `damaged` |
+| `final_sale` | no | Clearance, Non Returnable | `yes` / `no` |
+| `refund_status` | no | Refunded | blank = not refunded |
+
+Rows with problems (no order ID, a bad amount or date, a duplicate ID) are skipped, and the sidebar says why.
+Customers come from the file: pick one under **👤 Customer**.
+
+**Refund policy (PDF, TXT or MD).** The text is split into sections by its headings, such as
+`1. Returns`, `RETURNS` or Markdown `## Returns`. A file without headings is split into chunks. The assistant
+searches these sections to answer questions. You can see how your file was split in the
+**📊 Orders & refunds** tab. Scanned (image-only) PDFs have no text to read; use a text-based PDF or a .txt file.
+
+**Refund rules.** Eligibility is decided in code using the numbers under **📏 Refund rules**: return window,
+shorter window and its categories, defective-item window, supervisor limit and refund timing. When you
+upload your own policy, set these to match it. The AI explains the policy, but these numbers decide.
+
 ## Tests
 ```bash
 pip install pytest
 pytest -v
 ```
-`test_refund_agent.py` runs 28 tests without an API key. A scripted fake model drives the real
+`test_refund_agent.py` runs 40 tests without an API key. A scripted fake model drives the real
 LangGraph workflow. The tests cover policy search, the refund rules, approve/reject, double refunds,
-the supervisor limit, another customer's order, the refund amount, rupee formatting and the Streamlit UI.
+the supervisor limit, another customer's order, the refund amount, rupee formatting, CSV and PDF uploads,
+rule settings and the Streamlit UI.
 
 ## Settings (environment variables)
 | Variable | Default |

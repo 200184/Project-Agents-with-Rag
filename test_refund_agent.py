@@ -188,6 +188,104 @@ def test_refund_amount_comes_from_the_order_not_the_model():
     assert result_of(state, "request_refund")["amount"] == 10999
 
 
+# ---------------------------------------------------------------- uploaded data
+CUSTOM_CSV = """Order No,Customer,Product,Price,Category,Order Status,Delivery Date,Condition,Clearance
+A-77,ravi@example.com,Bluetooth Speaker,"₹4,599",electronics,Delivered,10/12/2026,new,no
+A-78,ravi@example.com,Yoga Mat,Rs. 1299,fitness,delivered,2026-11-01,used,no
+A-79,meera@example.com,Mixer Grinder,"18,500",home,Completed,12-12-2026,damaged,
+A-80,meera@example.com,Sunglasses,999,accessories,In Transit,,,yes
+,nobody,Broken row,100,,,,,
+""".encode()
+
+
+def test_load_orders_csv_understands_common_formats():
+    orders, warnings = ra.load_orders_csv(CUSTOM_CSV)
+    assert set(orders) == {"A-77", "A-78", "A-79", "A-80"}
+    assert len(warnings) == 1 and "Row 6" in warnings[0]  # the row without an order id
+    a77 = orders["A-77"]
+    assert a77["amount"] == 4599 and a77["delivered_date"] == "2026-12-10"  # dd/mm/yyyy
+    assert a77["status"] == "delivered" and a77["condition"] == "unopened"
+    assert orders["A-79"]["condition"] == "defective" and orders["A-79"]["amount"] == 18500
+    assert orders["A-80"]["status"] == "shipped" and orders["A-80"]["final_sale"] is True
+
+
+def test_load_orders_csv_rejects_missing_columns():
+    with pytest.raises(ValueError, match="Missing required column"):
+        ra.load_orders_csv(b"id,name\n1,Shoes\n")
+
+
+def test_load_orders_csv_rejects_empty_file():
+    with pytest.raises(ValueError):
+        ra.load_orders_csv(b"order_id,customer_id,item,amount\n")
+
+
+def test_sample_csv_round_trips():
+    orders, warnings = ra.load_orders_csv(ra.sample_orders_csv())
+    assert not warnings and len(orders) == 5
+    assert ra.check_eligibility(orders["ORD-1001"]).eligible  # same results as the built-in sample
+
+
+def test_pdf_policy_is_extracted_and_split_into_sections():
+    text = ra.extract_policy_text("policy.pdf", ra.sample_policy_pdf())
+    retriever = ra.PolicyRetriever(text, source="policy.pdf")
+    sections = [d.metadata["section"] for d in retriever.docs]
+    assert len(sections) == 8 and "3. Defective items" in sections
+    assert "3. Defective items" in [d.metadata["section"] for d in retriever.search("my item arrived broken")]
+
+
+def test_custom_pdf_policy_without_headings_is_chunked():
+    pdf = ra.make_pdf("Returns", ["We accept returns within 10 days of delivery for unworn shoes. " * 20,
+                                  "Refunds go back to UPI within 3 working days. " * 20])
+    retriever = ra.PolicyRetriever(ra.extract_policy_text("returns.pdf", pdf))
+    assert len(retriever.docs) >= 2
+    assert "UPI" in retriever.search("how fast is the refund to upi")[0].page_content
+
+
+def test_text_and_markdown_policies():
+    md = b"# Policy\n## Returns\nReturn within 7 days.\n## Refunds\nRefunds take 2 days."
+    assert [d.metadata["section"] for d in ra.PolicyRetriever(ra.extract_policy_text("p.md", md)).docs] == \
+        ["Returns", "Refunds"]
+    txt = b"RETURNS\nReturn within 7 days of delivery.\nREFUNDS\nRefunds take 2 days to arrive."
+    assert [d.metadata["section"] for d in ra.PolicyRetriever(ra.extract_policy_text("p.txt", txt)).docs] == \
+        ["RETURNS", "REFUNDS"]
+
+
+def test_scanned_or_empty_pdf_gives_clear_error():
+    with pytest.raises(ValueError, match="No text found"):
+        ra.extract_policy_text("scan.pdf", ra.make_pdf("", []))
+    with pytest.raises(ValueError, match="Could not read the PDF"):
+        ra.extract_policy_text("broken.pdf", b"not a pdf at all")
+
+
+def test_agent_works_end_to_end_with_uploaded_data():
+    orders, _ = ra.load_orders_csv(CUSTOM_CSV)
+    store = ra.OrderStore(orders)
+    assert store.customers() == ["meera@example.com", "ravi@example.com"]
+    # Mixer grinder: defective, ₹18,500 -> above the ₹15,000 limit -> needs a supervisor
+    state, paused, store = run(refund_request("A-79", customer_reports_defect=True), customer="meera@example.com",
+                               decision={"approved": True, "role": "supervisor", "reviewer": "lead"}, store=store)
+    assert paused[0].value["requires_supervisor"] is True
+    assert result_of(state, "request_refund")["status"] == "refund_processed"
+    # Yoga mat was used -> refused; lower-case order id still found
+    state, paused, _ = run(refund_request("a-78"), customer="ravi@example.com", store=store)
+    assert not paused and result_of(state, "request_refund")["status"] == "rejected"
+
+
+def test_rule_settings_change_the_decision():
+    order = ra.OrderStore().orders["ORD-1001"]  # electronics, delivered 11 days ago
+    assert ra.check_eligibility(order).eligible
+    strict = ra.RefundRules(short_window_days=7)
+    assert not ra.check_eligibility(order, rules=strict).eligible
+    cheap_limit = ra.RefundRules(supervisor_threshold=5000)
+    assert ra.check_eligibility(order, rules=cheap_limit).requires_supervisor
+
+
+def test_demo_mode_finds_uploaded_order_ids():
+    orders, _ = ra.load_orders_csv(CUSTOM_CSV)
+    demo = ra.DemoLLM(list(orders))
+    assert demo._find_order_ids("please refund a-77 thanks") == ["A-77"]
+
+
 # ---------------------------------------------------------------- models
 def test_build_llm_providers(monkeypatch):
     monkeypatch.setenv("GOOGLE_API_KEY", "dummy")
@@ -238,7 +336,7 @@ def test_ui_ineligible_order():
 
 def test_ui_suggestion_and_order_buttons():
     at = start_app()
-    next(b for b in at.button if b.label.startswith("I want to return my headphones")).click().run()
+    next(b for b in at.button if b.label.startswith("I want to return my Wireless Headphones")).click().run()
     assert "Refund request sent for approval" in chat_text(at)
 
     at = start_app()
